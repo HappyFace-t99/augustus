@@ -166,11 +166,12 @@ static void prepare_map_for_editing(int is_resize)
         scenario_editor_set_as_saved();
         scenario_event_copy_set_from_another_file(1, 1);
     } else {
-        scenario_editor_set_as_unsaved();
         // Update tiles with empty land or meadow last: map_tiles_update_all_empty_land clears all tiles
         // with TERRAIN_BUILDING which don't have a building on them yet
         map_tiles_update_all_empty_land();
         map_tiles_update_all_meadow();
+
+        scenario_editor_set_as_unsaved();
     }
 
     city_view_init();
