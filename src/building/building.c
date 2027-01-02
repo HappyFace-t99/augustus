@@ -816,7 +816,7 @@ int building_occupies_grid(building *b, int grid_offset)
     int x_max = x_min + b->size;
     int y_max = y_min + b->size;
 
-    if (x < x_min || x > x_max || y < y_min || y > y_max) {
+    if (x < x_min || x >= x_max || y < y_min || y >= y_max) {
         return 0;
     }
 
