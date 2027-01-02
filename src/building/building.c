@@ -5,6 +5,7 @@
 #include "building/construction.h"
 #include "building/construction_building.h"
 #include "building/construction_clear.h"
+#include "building/construction_routed.h"
 #include "building/data_transfer.h"
 #include "building/destruction.h"
 #include "building/distribution.h"
@@ -46,6 +47,8 @@
 #include "map/terrain.h"
 #include "map/tiles.h"
 
+#include <stdlib.h>
+
 #define BUILDING_ARRAY_SIZE_STEP 2000
 
 static struct {
@@ -59,6 +62,11 @@ static struct {
     int incorrect_houses;
     int unfixable_houses;
 } extra;
+
+static struct {
+    building *buildings;
+    unsigned int size;
+} preview;
 
 building *building_get(unsigned int id)
 {
@@ -86,20 +94,44 @@ int building_dist(int x, int y, int w, int h, building *b)
     return dist;
 }
 
-void building_get_from_buffer(buffer *buf, int id, building *b, int includes_building_size, int save_version,
-    int buffer_offset)
+int building_load_preview_from_buffer(buffer *buf, int save_version)
 {
-    buffer_set(buf, 0);
-    int building_buf_size = BUILDING_STATE_ORIGINAL_BUFFER_SIZE;
-    int buf_skip = 0;
+    building_free_preview();
 
-    if (includes_building_size) {
+    int building_buf_size = BUILDING_STATE_ORIGINAL_BUFFER_SIZE;
+    size_t buf_size = buf->size;
+    buffer_set(buf, 0);
+
+    if (save_version > SAVE_GAME_LAST_STATIC_VERSION) {
         building_buf_size = buffer_read_i32(buf);
-        buf_skip = 4;
+        buf_size -= 4;
     }
-    buf_skip += buffer_offset;
-    buffer_set(buf, building_buf_size * id + buf_skip);
-    building_state_load_from_buffer(buf, b, building_buf_size, save_version, 1);
+
+    int total = (int) buf_size / building_buf_size;
+    preview.buildings = calloc(total, sizeof(building));
+    if (!preview.buildings) {
+        return 0;
+    }
+    preview.size = total;
+
+    // Records must be read one after another: their real length can differ from building_buf_size
+    for (int i = 0; i < total; i++) {
+        building_state_load_from_buffer(buf, &preview.buildings[i], building_buf_size, save_version, 1);
+    }
+    return 1;
+}
+
+building *building_get_preview(unsigned int id)
+{
+    static building empty;
+    return id < preview.size ? &preview.buildings[id] : &empty;
+}
+
+void building_free_preview(void)
+{
+    free(preview.buildings);
+    preview.buildings = 0;
+    preview.size = 0;
 }
 
 int building_count(void)
@@ -251,6 +283,7 @@ building *building_create(building_type type, int x, int y)
 
     // subtype
     if (building_is_house(type)) {
+        b->cooldown_advanced_sentiment = type < BUILDING_HOUSE_SMALL_VILLA ? ADVANCED_SENTIMENT_COOLDOWN_TICKS : 0;
         b->subtype.house_level = type - BUILDING_HOUSE_VACANT_LOT;
     }
 
@@ -569,6 +602,49 @@ static int warehouse_repair(building *b)
     return full_cost;
 }
 
+// A highway quarter is only restored if the rest of its 2x2 block still exists
+// (or is remembered by another aqueduct ruin), so that no partial highway appears
+static int restorable_highway(int grid_offset, int crossing)
+{
+    static const int flags[4] = { TERRAIN_HIGHWAY_TOP_LEFT, TERRAIN_HIGHWAY_BOTTOM_LEFT,
+        TERRAIN_HIGHWAY_TOP_RIGHT, TERRAIN_HIGHWAY_BOTTOM_RIGHT };
+    static const int x_offset[4] = { 0, 0, 1, 1 };
+    static const int y_offset[4] = { 0, 1, 0, 1 };
+    int result = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!(crossing & flags[i])) {
+            continue;
+        }
+        int top_left = grid_offset - map_grid_delta(x_offset[i], y_offset[i]);
+        int complete = 1;
+        for (int j = 0; j < 4; j++) {
+            int offset = top_left + map_grid_delta(x_offset[j], y_offset[j]);
+            if (j != i && !map_terrain_is(offset, flags[j]) &&
+                !(map_building_rubble_crossing(offset) & flags[j])) {
+                complete = 0;
+                break;
+            }
+        }
+        if (complete) {
+            result |= flags[i];
+        }
+    }
+    return result;
+}
+
+static void restore_aqueduct_crossing(int grid_offset, int crossing)
+{
+    int terrain = (crossing & TERRAIN_ROAD) | restorable_highway(grid_offset, crossing);
+    if (!terrain) {
+        return;
+    }
+    int x = map_grid_offset_to_x(grid_offset);
+    int y = map_grid_offset_to_y(grid_offset);
+    map_terrain_add(grid_offset, terrain);
+    map_tiles_update_area_roads(x, y, 3);
+    map_tiles_update_area_highways(x - 1, y - 1, 3);
+}
+
 int building_repair_at(int grid_offset)
 {
     building *b = building_get(map_building_rubble_building_id(grid_offset));
@@ -600,7 +676,7 @@ int building_repair_at(int grid_offset)
         return warehouse_repair(b);
     }
     // flags and placeholders
-    int og_size = 0, og_grid_offset = 0, og_orientation = 0, og_storage_id = 0, wall = 0, is_house_lot = 0, success = 0;
+    int og_size = 0, og_grid_offset = 0, og_orientation = 0, og_storage_id = 0, wall = 0, aqueduct = 0, is_house_lot = 0, success = 0;
     building_type og_type = BUILDING_NONE;
     get_rubble_data(b, &og_size, &og_grid_offset, &og_orientation, &og_type);
     //  Backup building data
@@ -631,6 +707,7 @@ int building_repair_at(int grid_offset)
     }
     map_terrain_backup(); // backup the terrain in case of failure
     int cleared = building_construction_prepare_terrain(grid_slice, CLEAR_MODE_RUBBLE, COST_PROCESS);
+    int crossing = map_building_rubble_crossing(grid_offset);
     if (is_house_lot) {
         success = building_construction_fill_vacant_lots(grid_slice);
     } else if (type_to_place == BUILDING_WALL || type_to_place == BUILDING_TOWER) {
@@ -647,6 +724,18 @@ int building_repair_at(int grid_offset)
             success = building_construction_place_building(type_to_place, x, y, 1);
         }
 
+    } else if (type_to_place == BUILDING_AQUEDUCT) {
+        int cost = 0;
+        aqueduct = 1;
+        // aqueduct placement relies on routing
+        map_routing_update_land(); // updating routing after preparing the terrain
+        success =  building_construction_place_aqueduct(0, x, y, x, y, &cost, 0);
+        if (success) {
+            restore_aqueduct_crossing(grid_offset, crossing);
+            map_tiles_update_region_aqueducts(x-1, y-1, x+1, y+1);
+            // routing is not updated in building_construction_place_aqueduct
+            map_routing_update_land(); // updating routing after successful placement
+        }
     } else {
         if (type_to_place == BUILDING_GATEHOUSE) {
             wall = 1;
@@ -656,6 +745,9 @@ int building_repair_at(int grid_offset)
     building *new_building = building_get(map_building_at(map_grid_offset(x, y)));
     if (!success || !cleared) {
         map_terrain_restore(); // restore terrain on failure
+        if (aqueduct) {
+            map_routing_update_land(); // restore routing on failure
+        }
         city_finance_process_construction(-cleared); // refund clearing cost
         city_warning_show(WARNING_REPAIR_IMPOSSIBLE, NEW_WARNING_SLOT);
         return 0;
@@ -665,6 +757,12 @@ int building_repair_at(int grid_offset)
     if (type_to_place == BUILDING_PALISADE_GATE) {
         map_terrain_add(new_building->grid_offset, TERRAIN_ROAD);
         map_tiles_update_all_roads();
+        map_routing_update_land();
+    }
+
+    // Refresh aqueduct connections when rebuilding reservoirs
+    if (type_to_place == BUILDING_RESERVOIR) {
+        map_tiles_update_all_aqueducts(0);
     }
 
     if (building_is_storage(type_to_place) && b->storage_id) {
@@ -742,7 +840,7 @@ void building_update_state(void)
         }
 
         // patch the phantom bridge entry in the buildings array after a bridge deletion
-        if ((b->type == BUILDING_LOW_BRIDGE || b->type == BUILDING_SHIP_BRIDGE) 
+        if ((b->type == BUILDING_LOW_BRIDGE || b->type == BUILDING_SHIP_BRIDGE)
             && (b->state == BUILDING_STATE_IN_USE || b->state == BUILDING_STATE_MOTHBALLED)
             && (map_building_at(b->grid_offset) != b->id)) {
                 b->state = BUILDING_STATE_UNUSED;
@@ -780,6 +878,10 @@ void building_update_state(void)
                 map_building_set_rubble_grid_building_id(b->grid_offset, 0, b->size);
             }
             // building_delete(b); // keep the rubbled building as a reference for reconstruction
+            if (b->type == BUILDING_BURNING_RUIN && b->grid_offset != b->data.rubble.og_grid_offset) {
+                // but still delete extra ruin buildings that destroy_on_fire created
+                building_delete(b);
+            }
 
         } else if (b->state == BUILDING_STATE_DELETED_BY_GAME) {
             building_delete(b);
@@ -956,6 +1058,31 @@ int building_is_mars_temple(building_type type)
 int building_is_venus_temple(building_type type)
 {
     return (type == BUILDING_SMALL_TEMPLE_VENUS || type == BUILDING_LARGE_TEMPLE_VENUS);
+}
+
+int building_is_small_temple(building_type type)
+{
+    return type >= BUILDING_SMALL_TEMPLE_CERES && type <= BUILDING_SMALL_TEMPLE_VENUS;
+}
+
+int building_is_large_temple(building_type type)
+{
+    return type >= BUILDING_LARGE_TEMPLE_CERES && type <= BUILDING_LARGE_TEMPLE_VENUS;
+}
+
+int building_is_grand_temple(building_type type)
+{
+    return (type >= BUILDING_GRAND_TEMPLE_CERES && type <= BUILDING_GRAND_TEMPLE_VENUS) || type == BUILDING_PANTHEON;
+}
+
+int building_is_decorative_tree(building_type type)
+{
+    return (type >= BUILDING_PINE_TREE && type <= BUILDING_DATE_TREE) || type == BUILDING_WILLOW_TREE;
+}
+
+int building_is_decorative_path(building_type type)
+{
+    return (type >= BUILDING_PINE_PATH && type <= BUILDING_DATE_PATH) || type == BUILDING_GARDEN_PATH;
 }
 
 // All buildings capable of collecting and storing goods as a market

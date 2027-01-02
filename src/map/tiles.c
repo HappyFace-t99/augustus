@@ -179,6 +179,54 @@ void map_tiles_update_all_rocks(void)
     foreach_map_tile(set_rock_image);
 }
 
+static int hill_base_image(void)
+{
+    switch (scenario_property_climate()) {
+        case CLIMATE_NORTHERN:
+            return assets_get_image_id("Terrain_Maps", "Hills_N_01");
+        case CLIMATE_DESERT:
+            return assets_get_image_id("Terrain_Maps", "Hills_S_01");
+        default:
+            return assets_get_image_id("Terrain_Maps", "Hills_C_01");
+    }
+}
+
+static int is_updatable_hill(int grid_offset)
+{
+    return map_terrain_is(grid_offset, TERRAIN_HILL) &&
+        !map_terrain_is(grid_offset, TERRAIN_ELEVATION | TERRAIN_ACCESS_RAMP);
+}
+
+static void clear_hill_image(int x, int y, int grid_offset)
+{
+    if (is_updatable_hill(grid_offset)) {
+        map_image_set(grid_offset, 0);
+        map_property_set_multi_tile_size(grid_offset, 1);
+        map_property_mark_draw_tile(grid_offset);
+    }
+}
+
+// Hills are full tiles like rocks: a 2x2 block of hill tiles gets a large hill (variants 09-12),
+// any other hill tile gets a small one (variants 01-08)
+static void set_hill_image(int x, int y, int grid_offset)
+{
+    if (!is_updatable_hill(grid_offset) || map_image_at(grid_offset)) {
+        return;
+    }
+    int base = hill_base_image();
+    if (is_all_terrain_in_area(x, y, 2, TERRAIN_HILL)) {
+        map_building_tiles_add(0, x, y, 2, base + 8 + (map_random_get(grid_offset) & 3), TERRAIN_HILL);
+    } else {
+        map_building_tiles_add(0, x, y, 1, base + (map_random_get(grid_offset) & 7), TERRAIN_HILL);
+    }
+}
+
+void map_tiles_update_all_hills(void)
+{
+    foreach_map_tile(clear_hill_image);
+    foreach_map_tile(set_hill_image);
+}
+
 static void update_tree_image(int x, int y, int grid_offset)
 {
     if (map_terrain_is(grid_offset, TERRAIN_TREE) &&
@@ -972,7 +1020,7 @@ static int clear_highway_from_top(int grid_offset, int measure_only)
     int y = map_grid_offset_to_y(grid_offset);
     int terrain = TERRAIN_HIGHWAY_TOP_LEFT;
     for (int xx = x; xx <= x + 1; xx++) {
-        for (int yy = y; yy <= y + 1; yy++) {
+        for (int yy = y; yy <= y + 1; yy++, terrain <<= 1) { // each position has its own flag, even if a tile is missing
             int highway_offset = map_grid_offset(xx, yy);
             if (!map_terrain_is(highway_offset, TERRAIN_HIGHWAY)) {
                 continue;
@@ -981,7 +1029,6 @@ static int clear_highway_from_top(int grid_offset, int measure_only)
             if (!measure_only) {
                 map_terrain_remove(highway_offset, terrain);
             }
-            terrain <<= 1;
             cleared = 1;
         }
     }
@@ -1295,7 +1342,7 @@ static void set_overlay_native_ground(int grid_offset)
 
 static void set_marshland_image(int x, int y, int grid_offset)
 {
-    if (!map_terrain_is(grid_offset, TERRAIN_MARSHLAND)) {
+    if (!map_terrain_is(grid_offset, TERRAIN_MARSHLAND) || map_terrain_is(grid_offset, TERRAIN_BUILDING)) {
         map_marsh_image_set(grid_offset, 0);
         return;
     }
@@ -1331,7 +1378,7 @@ static int beach_base_image(void)
 
 static void set_beach_image(int x, int y, int grid_offset)
 {
-    if (!map_terrain_is(grid_offset, TERRAIN_BEACH)) {
+    if (!map_terrain_is(grid_offset, TERRAIN_BEACH) || map_terrain_is(grid_offset, TERRAIN_BUILDING)) {
         map_beach_image_set(grid_offset, 0);
         return;
     }
@@ -1570,6 +1617,7 @@ static void set_elevation_image(int x, int y, int grid_offset)
         } else {
             map_property_set_multi_tile_xy(grid_offset, 0, 0, 1);
             map_terrain_add(grid_offset, TERRAIN_ELEVATION);
+            map_terrain_remove(grid_offset, TERRAIN_ROAD); // terrain could be a road when using the editor
             map_image_set(grid_offset, image_group(GROUP_TERRAIN_ELEVATION) + img->group_offset + img->item_offset);
         }
     }
@@ -1689,6 +1737,7 @@ void map_tiles_update_all(void)
     map_tiles_update_all_beach();
     map_tiles_update_all_earthquake();
     map_tiles_update_all_rocks();
+    map_tiles_update_all_hills();
     foreach_map_tile(set_tree_image);
     foreach_map_tile(set_shrub_image);
     map_tiles_update_all_gardens();
